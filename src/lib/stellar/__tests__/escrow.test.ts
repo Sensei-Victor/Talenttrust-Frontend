@@ -2,20 +2,28 @@
 // stellar-base XDR needs Node typed arrays; jsdom has its own Uint8Array realm
 // (same pattern as createContract/escrow.test.ts).
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { nativeToScVal, TransactionBuilder, xdr, type Transaction } from '@stellar/stellar-sdk';
+import { BASE_FEE, nativeToScVal, TransactionBuilder, xdr, type Transaction } from '@stellar/stellar-sdk';
 import {
   formatStroops,
   extractContractErrorCode,
   CONTRACT_ERRORS,
   getContract,
+  getEscrowContract,
+  escrowIdScVal,
+  getMilestoneDue,
+  getMilestoneDues,
   buildDepositTx,
   buildReleaseTx,
+  buildSetMilestoneDueTx,
+  buildReclaimOverdueTx,
   buildCancelTx,
+  buildOpenDisputeTx,
+  buildResolveDisputeTx,
   TX_TIMEOUT_SECONDS,
   decodeEscrow,
   EscrowDecodeError,
 } from '../escrow';
-import { simulateRead } from '../rpc';
+import { simulateRead, NETWORK_PASSPHRASE } from '../rpc';
 import { CONTRACT_ERRORS as sharedNames, escrowErrorMessage } from '../errors';
 import { createFakeSoroban, installFakeSoroban } from '@/test/fakeSoroban';
 
@@ -83,6 +91,46 @@ describe('TX_TIMEOUT_SECONDS', () => {
   );
 });
 
+describe('dispute transaction builders', () => {
+  const CALLER = 'GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF';
+
+  beforeEach(() => {
+    installFakeSoroban(createFakeSoroban());
+  });
+  afterEach(() => {
+    installFakeSoroban(null);
+  });
+
+  it('encodes open_dispute(id: u64, caller: address)', async () => {
+    const built = await buildOpenDisputeTx(42, CALLER);
+    const tx = TransactionBuilder.fromXDR(built.xdr, built.networkPassphrase) as Transaction;
+    const op = tx.operations[0] as unknown as {
+      func: { invokeContract: { functionName: { toString(): string }; args: xdr.ScVal[] } };
+    };
+    const invoke = op.func.invokeContract;
+
+    expect(invoke.functionName.toString()).toBe('open_dispute');
+    expect(invoke.args[0].toXDR('base64')).toBe(nativeToScVal(42n, { type: 'u64' }).toXDR('base64'));
+    expect(invoke.args[1].toXDR('base64')).toBe(nativeToScVal(CALLER, { type: 'address' }).toXDR('base64'));
+  });
+
+  it('encodes resolve_dispute(caller, id: u64, freelancer_bps: u32, bond_to_opener: bool)', async () => {
+    const built = await buildResolveDisputeTx(CALLER, 42, 7500, true);
+    const tx = TransactionBuilder.fromXDR(built.xdr, built.networkPassphrase) as Transaction;
+    const op = tx.operations[0] as unknown as {
+      func: { invokeContract: { functionName: { toString(): string }; args: xdr.ScVal[] } };
+    };
+    const invoke = op.func.invokeContract;
+
+    expect(invoke.functionName.toString()).toBe('resolve_dispute');
+    expect(invoke.args[0].toXDR('base64')).toBe(nativeToScVal(CALLER, { type: 'address' }).toXDR('base64'));
+    expect(invoke.args[1].toXDR('base64')).toBe(nativeToScVal(42n, { type: 'u64' }).toXDR('base64'));
+    expect(invoke.args[2].toXDR('base64')).toBe(xdr.ScVal.scvU32(7500).toXDR('base64'));
+    expect(invoke.args[3].toXDR('base64')).toBe(xdr.ScVal.scvBool(true).toXDR('base64'));
+  });
+});
+
+
 describe('CONTRACT_ERRORS', () => {
   it('re-exports the shared derived lookup', () => expect(CONTRACT_ERRORS).toBe(sharedNames));
   it('maps 5 → ContractNotFound', () => expect(CONTRACT_ERRORS[5]).toBe('ContractNotFound'));
@@ -101,7 +149,7 @@ describe('getContract', () => {
     mockSimulateRead.mockReset();
   });
 
-  it('delegates to simulateRead with a u32 ScVal id and decodes the result', async () => {
+  it('delegates to simulateRead with a u64 ScVal id and decodes the result', async () => {
     mockSimulateRead.mockResolvedValue(escrowFixture() as xdr.ScVal);
 
     const result = await getContract(42);
@@ -111,8 +159,9 @@ describe('getContract', () => {
     expect(method).toBe('get_contract');
     expect(args).toHaveLength(1);
     expect(args[0]).toBeInstanceOf(xdr.ScVal);
+    expect((args[0] as xdr.ScVal).type).toBe('scvU64');
     expect((args[0] as xdr.ScVal).toXDR('base64')).toBe(
-      xdr.ScVal.scvU32(42).toXDR('base64')
+      xdr.ScVal.scvU64(42n).toXDR('base64')
     );
 
     expect(result.id).toBe(42);
@@ -188,5 +237,229 @@ describe('decodeEscrow', () => {
   it('rejects a missing required milestone field', () => {
     expect(() => decodeEscrow(escrowFixture({ milestones: [{ title: 'Build', released: false }] }), 1))
       .toThrow(/milestones\[0\]\.amount/);
+  });
+});
+
+describe('escrowIdScVal', () => {
+  it('encodes a non-negative integer id as scvU64', () => {
+    const scv = escrowIdScVal(42);
+    expect(scv.type).toBe('scvU64');
+    expect(scv.value).toBe(42n);
+    expect(scv.toXDR('base64')).toBe(xdr.ScVal.scvU64(42n).toXDR('base64'));
+  });
+
+  it('accepts a bigint id', () => {
+    expect(escrowIdScVal(7n).toXDR('base64')).toBe(xdr.ScVal.scvU64(7n).toXDR('base64'));
+  });
+
+  it.each([-1, 1.5, Number.MAX_SAFE_INTEGER + 1, NaN, '7' as unknown as number])(
+    'rejects invalid id %s',
+    (id) => {
+      expect(() => escrowIdScVal(id)).toThrow();
+    },
+  );
+
+  it.each([-1n])('rejects negative bigint id %s', (id) => {
+    expect(() => escrowIdScVal(id)).toThrow(RangeError);
+  });
+});
+
+describe('transaction builder argument encoding', () => {
+  const CLIENT = 'GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF';
+
+  beforeEach(() => {
+    installFakeSoroban(createFakeSoroban());
+  });
+  afterEach(() => {
+    installFakeSoroban(null);
+  });
+
+  /** Decode the first operation's invokeContract call from a built transaction. */
+  function invokeArgs(built: { xdr: string; networkPassphrase: string }) {
+    const tx = TransactionBuilder.fromXDR(built.xdr, built.networkPassphrase) as Transaction;
+    const op = tx.operations[0] as unknown as {
+      func: { invokeContract: { functionName: { toString(): string }; args: xdr.ScVal[] } };
+    };
+    const invoke = op.func.invokeContract;
+    return { name: invoke.functionName.toString(), args: invoke.args };
+  }
+
+  it('deposit_funds encodes id as u64 and amount as i128', async () => {
+    const { name, args } = invokeArgs(await buildDepositTx(7, 5_000_000n, CLIENT));
+    expect(name).toBe('deposit_funds');
+    expect(args).toHaveLength(2);
+    expect(args[0].type).toBe('scvU64');
+    expect(args[0].value).toBe(7n);
+    expect(args[1].type).toBe('scvI128');
+  });
+
+  it('release_milestone encodes id as u64 and milestone index as u32', async () => {
+    const { name, args } = invokeArgs(await buildReleaseTx(7, 2, CLIENT));
+    expect(name).toBe('release_milestone');
+    expect(args).toHaveLength(2);
+    expect(args[0].type).toBe('scvU64');
+    expect(args[0].value).toBe(7n);
+    expect(args[1].type).toBe('scvU32');
+    expect(args[1].value).toBe(2);
+  });
+
+  it('cancel_contract encodes id as u64', async () => {
+    const { name, args } = invokeArgs(await buildCancelTx(7, CLIENT));
+    expect(name).toBe('cancel_contract');
+    expect(args).toHaveLength(1);
+    expect(args[0].type).toBe('scvU64');
+    expect(args[0].value).toBe(7n);
+  });
+
+  it('getContract passes a u64 id to simulateRead', async () => {
+    vi.mocked(simulateRead).mockResolvedValue(escrowFixture() as xdr.ScVal);
+    await getContract(9);
+    const [, args] = vi.mocked(simulateRead).mock.calls[0];
+    expect((args[0] as xdr.ScVal).type).toBe('scvU64');
+    expect((args[0] as xdr.ScVal).value).toBe(9n);
+  });
+});
+
+describe('fake Soroban ABI checks', () => {
+  it('rejects a u32-encoded escrow id argument', async () => {
+    const fake = createFakeSoroban();
+    installFakeSoroban(fake);
+    try {
+      const tx = {
+        operations: [
+          {
+            func: {
+              invokeContract: {
+                functionName: 'release_milestone',
+                args: [xdr.ScVal.scvU32(1), xdr.ScVal.scvU32(0)],
+              },
+            },
+          },
+        ],
+      };
+      await expect(fake.server.simulateTransaction(tx)).rejects.toThrow(/scvU64/);
+    } finally {
+      installFakeSoroban(null);
+    }
+  });
+
+  it('accepts correctly typed escrow arguments', async () => {
+    const fake = createFakeSoroban({ readRetval: escrowFixture() as xdr.ScVal });
+    installFakeSoroban(fake);
+    try {
+      const contract = getEscrowContract();
+      const account = await fake.server.getAccount(CLIENT_ADDR);
+      const op = contract.call(
+        'release_milestone',
+        escrowIdScVal(3),
+        nativeToScVal(1, { type: 'u32' }),
+      );
+      const tx = new TransactionBuilder(account, {
+        fee: BASE_FEE,
+        networkPassphrase: NETWORK_PASSPHRASE,
+      }).addOperation(op).setTimeout(180).build();
+      const sim = (await fake.server.simulateTransaction(tx)) as { result?: { retval?: xdr.ScVal } };
+      expect(sim.result?.retval).toBeInstanceOf(xdr.ScVal);
+    } finally {
+      installFakeSoroban(null);
+    }
+  });
+});
+
+const CLIENT_ADDR = 'GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF';
+
+
+describe('getMilestoneDue', () => {
+  const mockSimulateRead = vi.mocked(simulateRead);
+
+  beforeEach(() => {
+    mockSimulateRead.mockReset();
+  });
+
+  it('decodes a u64 deadline into unix seconds and passes u32 id and index', async () => {
+    mockSimulateRead.mockResolvedValue(
+      xdr.ScVal.scvU64(BigInt(1_772_721_000)) as xdr.ScVal,
+    );
+
+    const due = await getMilestoneDue(42, 3);
+
+    expect(due).toBe(1_772_721_000);
+    expect(mockSimulateRead).toHaveBeenCalledTimes(1);
+    const [method, args] = mockSimulateRead.mock.calls[0];
+    expect(method).toBe('get_milestone_due');
+    expect(args).toHaveLength(2);
+    expect((args[0] as xdr.ScVal).toXDR('base64')).toBe(
+      xdr.ScVal.scvU32(42).toXDR('base64'),
+    );
+    expect((args[1] as xdr.ScVal).toXDR('base64')).toBe(
+      xdr.ScVal.scvU32(3).toXDR('base64'),
+    );
+  });
+
+  it('returns null when the contract reports no deadline (void retval)', async () => {
+    mockSimulateRead.mockResolvedValue(xdr.ScVal.scvVoid());
+    await expect(getMilestoneDue(7, 0)).resolves.toBeNull();
+  });
+
+  it('rejects with the shared message when the read fails', async () => {
+    mockSimulateRead.mockRejectedValue(new Error('HostError: Error(Contract, #5)'));
+    await expect(getMilestoneDue(9, 1)).rejects.toThrow(escrowErrorMessage(5)!);
+  });
+
+  it('per-milestone failures collapse to null instead of failing the whole vector', async () => {
+    mockSimulateRead.mockRejectedValue(new Error('transient RPC error'));
+    await expect(getMilestoneDues(3, 2)).resolves.toEqual([null, null]);
+    expect(mockSimulateRead).toHaveBeenCalledTimes(2);
+  });
+});
+
+describe('due-date and reclaim transaction builders', () => {
+  beforeEach(() => {
+    installFakeSoroban(createFakeSoroban());
+  });
+  afterEach(() => {
+    installFakeSoroban(null);
+  });
+
+  const CLIENT = 'GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF';
+
+  /** Decode a built tx into its invoked function name and ScVal args. */
+  function decodeInvocation(built: { xdr: string; networkPassphrase: string }) {
+    const tx = TransactionBuilder.fromXDR(built.xdr, built.networkPassphrase) as Transaction;
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    const invoke = (tx.operations[0] as any).func?.invokeContract;
+    expect(invoke).toBeTruthy();
+    const name = String(invoke.functionName);
+    const args: xdr.ScVal[] = invoke.args;
+    return { name, args };
+  }
+
+  it('builds set_milestone_due with the full u64 deadline vector', async () => {
+    const built = await buildSetMilestoneDueTx(5, [1_772_721_000, null], CLIENT);
+
+    const { name, args } = decodeInvocation(built);
+    expect(name).toBe('set_milestone_due');
+    expect((args[0] as xdr.ScVal).toXDR('base64')).toBe(
+      xdr.ScVal.scvU32(5).toXDR('base64'),
+    );
+    expect((args[1] as xdr.ScVal).toXDR('base64')).toBe(
+      xdr.ScVal.scvVec([
+        xdr.ScVal.scvU64(BigInt(1_772_721_000)),
+        xdr.ScVal.scvU64(0n),
+      ]).toXDR('base64'),
+    );
+  });
+
+  it('builds reclaim_overdue with u32 id and milestone index', async () => {
+    const built = await buildReclaimOverdueTx(5, 2, CLIENT);
+
+    const { name, args } = decodeInvocation(built);
+    expect(name).toBe('reclaim_overdue');
+    expect((args[0] as xdr.ScVal).toXDR('base64')).toBe(
+      xdr.ScVal.scvU32(5).toXDR('base64'),
+    );
+    expect((args[1] as xdr.ScVal).toXDR('base64')).toBe(
+      xdr.ScVal.scvU32(2).toXDR('base64'),
+    );
   });
 });
