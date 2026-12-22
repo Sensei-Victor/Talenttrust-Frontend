@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { api, ApiError, parseRetryAfter, unwrapContract } from '@/lib/api';
+import { api, ApiError, parseRetryAfter, unwrapContract, unwrapReputation, listContracts, getStats } from '@/lib/api';
 
 describe('parseRetryAfter', () => {
   it('returns null for missing or invalid values', () => {
@@ -310,3 +310,186 @@ describe('unwrapContract', () => {
   });
 });
 
+
+describe('listContracts', () => {
+  afterEach(() => vi.restoreAllMocks());
+
+  const baseUrl = 'https://talenttrust-backend.vercel.app';
+
+  const contract = {
+    id: 1,
+    status: 'Created' as const,
+    title: 'Test',
+    client: 'GCLIENT',
+    freelancer: 'GFREELANCER',
+    token: 'native',
+    milestones: [],
+    totalAmount: 0,
+    fundedAmount: 0,
+    releasedAmount: 0,
+    reputationIssued: false,
+  };
+
+  const jsonResponse = (body: unknown, status = 200) =>
+    new Response(JSON.stringify(body), {
+      status,
+      headers: { 'content-type': 'application/json' },
+    });
+
+  it('calls /api/v1/contracts with no query string when no opts given', async () => {
+    const fetchMock = vi.fn().mockResolvedValue(jsonResponse([contract]));
+    vi.stubGlobal('fetch', fetchMock);
+    await listContracts();
+    const calledUrl = fetchMock.mock.calls[0][0] as string;
+    expect(calledUrl).toBe(`${baseUrl}/api/v1/contracts`);
+    expect(calledUrl).not.toContain('?');
+  });
+
+  it('calls /api/v1/contracts with no query string when opts is empty', async () => {
+    const fetchMock = vi.fn().mockResolvedValue(jsonResponse([contract]));
+    vi.stubGlobal('fetch', fetchMock);
+    await listContracts({});
+    const calledUrl = fetchMock.mock.calls[0][0] as string;
+    expect(calledUrl).toBe(`${baseUrl}/api/v1/contracts`);
+    expect(calledUrl).not.toContain('?');
+  });
+
+  it('appends ?party= when only party is given', async () => {
+    const fetchMock = vi.fn().mockResolvedValue(jsonResponse([contract]));
+    vi.stubGlobal('fetch', fetchMock);
+    await listContracts({ party: 'GABCDEF' });
+    const calledUrl = fetchMock.mock.calls[0][0] as string;
+    expect(calledUrl).toBe(`${baseUrl}/api/v1/contracts?party=GABCDEF`);
+  });
+
+  it('appends ?status= when only status is given', async () => {
+    const fetchMock = vi.fn().mockResolvedValue(jsonResponse([contract]));
+    vi.stubGlobal('fetch', fetchMock);
+    await listContracts({ status: 'Funded' });
+    const calledUrl = fetchMock.mock.calls[0][0] as string;
+    expect(calledUrl).toBe(`${baseUrl}/api/v1/contracts?status=Funded`);
+  });
+
+  it('appends both params when party and status are given', async () => {
+    const fetchMock = vi.fn().mockResolvedValue(jsonResponse([contract]));
+    vi.stubGlobal('fetch', fetchMock);
+    await listContracts({ party: 'GABCDEF', status: 'Completed' });
+    const calledUrl = fetchMock.mock.calls[0][0] as string;
+    expect(calledUrl).toBe(`${baseUrl}/api/v1/contracts?party=GABCDEF&status=Completed`);
+  });
+
+  it('returns parsed contracts on a valid response', async () => {
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(jsonResponse([contract])));
+    await expect(listContracts()).resolves.toEqual([contract]);
+  });
+
+  it('throws ApiError kind: schema when the response body does not match the schema', async () => {
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(jsonResponse({ not: 'a list' })));
+    await expect(listContracts()).rejects.toMatchObject({ kind: 'schema' });
+  });
+});
+
+describe('getStats', () => {
+  afterEach(() => vi.restoreAllMocks());
+
+  const jsonResponse = (body: unknown, status = 200) =>
+    new Response(JSON.stringify(body), {
+      status,
+      headers: { 'content-type': 'application/json' },
+    });
+
+  const validStats = {
+    contracts: 10,
+    byStatus: {
+      Created: 1,
+      Funded: 2,
+      Completed: 3,
+      Disputed: 1,
+      Resolved: 2,
+      Cancelled: 1,
+    },
+    totalEscrowed: 5000,
+    totalReleased: 3000,
+  };
+
+  it('returns parsed stats on a valid response', async () => {
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(jsonResponse(validStats)));
+    await expect(getStats()).resolves.toEqual(validStats);
+  });
+
+  it('unwraps a { data: stats } envelope', async () => {
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(jsonResponse({ data: validStats })));
+    await expect(getStats()).resolves.toEqual(validStats);
+  });
+
+  it('throws ApiError kind: schema when the body is missing required fields', async () => {
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(jsonResponse({ contracts: 'not-a-number' })));
+    await expect(getStats()).rejects.toMatchObject({ kind: 'schema' });
+  });
+
+  it('throws ApiError kind: schema when the body is not an object', async () => {
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(jsonResponse([1, 2, 3])));
+    await expect(getStats()).rejects.toMatchObject({ kind: 'schema' });
+  });
+});
+
+describe('unwrapReputation', () => {
+  const validReputation = {
+    address: 'GABCDEF',
+    completedContracts: 5,
+    totalRating: 23,
+    averageRating: 4.6,
+  };
+
+  it('parses a top-level valid reputation object', () => {
+    expect(unwrapReputation(validReputation)).toEqual(validReputation);
+  });
+
+  it('unwraps a { data: reputation } envelope', () => {
+    expect(unwrapReputation({ data: validReputation })).toEqual(validReputation);
+  });
+
+  it('returns null for a missing address field', () => {
+    expect(unwrapReputation({ completedContracts: 5, totalRating: 23, averageRating: 4.6 })).toBeNull();
+  });
+
+  it('returns null when a numeric field is not a number', () => {
+    expect(unwrapReputation({ ...validReputation, averageRating: 'five' })).toBeNull();
+  });
+
+  it('returns null for null, undefined, and non-objects', () => {
+    expect(unwrapReputation(null)).toBeNull();
+    expect(unwrapReputation(undefined)).toBeNull();
+    expect(unwrapReputation('string')).toBeNull();
+    expect(unwrapReputation(42)).toBeNull();
+  });
+});
+
+describe('reputation endpoint integration', () => {
+  afterEach(() => vi.restoreAllMocks());
+
+  const validReputation = {
+    address: 'GABCDEF',
+    completedContracts: 5,
+    totalRating: 23,
+    averageRating: 4.6,
+  };
+
+  const jsonResponse = (body: unknown, status = 200) =>
+    new Response(JSON.stringify(body), {
+      status,
+      headers: { 'content-type': 'application/json' },
+    });
+
+  it('fetches and parses a valid reputation payload', async () => {
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(jsonResponse(validReputation)));
+    const raw = await api<unknown>(`/api/v1/reputation/${encodeURIComponent(validReputation.address)}`);
+    expect(unwrapReputation(raw)).toEqual(validReputation);
+  });
+
+  it('returns null from unwrapReputation on a malformed response', async () => {
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(jsonResponse({ address: 'GABCDEF' })));
+    const raw = await api<unknown>(`/api/v1/reputation/${encodeURIComponent('GABCDEF')}`);
+    expect(unwrapReputation(raw)).toBeNull();
+  });
+});
