@@ -11,6 +11,10 @@ import {
   buildDepositTx,
   buildReleaseTx,
   buildCancelTx,
+  buildSubmitMilestoneTx,
+  buildClaimMilestoneTx,
+  getMilestoneStatus,
+  getReviewWindow,
   TX_TIMEOUT_SECONDS,
   decodeEscrow,
   EscrowDecodeError,
@@ -69,6 +73,8 @@ describe('TX_TIMEOUT_SECONDS', () => {
     ['deposit', () => buildDepositTx(1, 10_000_000n, CLIENT)],
     ['release', () => buildReleaseTx(1, 0, CLIENT)],
     ['cancel', () => buildCancelTx(1, CLIENT)],
+    ['submit_milestone', () => buildSubmitMilestoneTx(1, 0, CLIENT)],
+    ['claim_milestone', () => buildClaimMilestoneTx(1, 0, CLIENT)],
   ])(
     'bounds the %s transaction validity to 180 s (decoded timeBounds.maxTime)',
     async (_name, build) => {
@@ -188,5 +194,55 @@ describe('decodeEscrow', () => {
   it('rejects a missing required milestone field', () => {
     expect(() => decodeEscrow(escrowFixture({ milestones: [{ title: 'Build', released: false }] }), 1))
       .toThrow(/milestones\[0\]\.amount/);
+  });
+});
+
+describe('getMilestoneStatus', () => {
+  const mockSimulateRead = vi.mocked(simulateRead);
+
+  beforeEach(() => {
+    mockSimulateRead.mockReset();
+  });
+
+  it.each(['Pending', 'Submitted', 'Released'] as const)(
+    'decodes the %s milestone status',
+    async (variant) => {
+      mockSimulateRead.mockResolvedValue(
+        nativeToScVal([variant]) as xdr.ScVal
+      );
+      await expect(getMilestoneStatus(1, 0)).resolves.toBe(variant);
+      expect(mockSimulateRead).toHaveBeenCalledWith('get_milestone_status', [
+        expect.any(xdr.ScVal),
+        expect.any(xdr.ScVal),
+      ]);
+    }
+  );
+
+  it('throws on an unknown status variant', async () => {
+    mockSimulateRead.mockResolvedValue(
+      nativeToScVal(['UnknownVariant']) as xdr.ScVal
+    );
+    await expect(getMilestoneStatus(1, 0)).rejects.toThrow('Unknown milestone status');
+  });
+});
+
+describe('getReviewWindow', () => {
+  const mockSimulateRead = vi.mocked(simulateRead);
+
+  beforeEach(() => {
+    mockSimulateRead.mockReset();
+  });
+
+  it('returns the window as a number when the contract returns a bigint', async () => {
+    mockSimulateRead.mockResolvedValue(nativeToScVal(300n) as xdr.ScVal);
+    await expect(getReviewWindow(1)).resolves.toBe(300);
+    expect(mockSimulateRead).toHaveBeenCalledWith('get_review_window', [
+      expect.any(xdr.ScVal),
+    ]);
+  });
+
+  it('returns 0 for a zero window', async () => {
+    mockSimulateRead.mockResolvedValue(nativeToScVal(0n) as xdr.ScVal);
+    await expect(getReviewWindow(1)).resolves.toBe(0);
   });
 });

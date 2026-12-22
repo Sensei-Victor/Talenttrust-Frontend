@@ -15,6 +15,7 @@ import { simulateSignSubmit, TxStatus } from '@/lib/stellar/submit';
 import { isTransactionCancelled } from '@/lib/stellar/transaction';
 import { parseContractError } from '@/lib/stellar/errors';
 import { explorerTxUrl } from '@/lib/stellar/config';
+import { OnChainMilestoneReview } from './OnChainMilestoneReview';
 
 // ── Guard logic (pure, exported for tests) ───────────────────────────────────
 
@@ -22,6 +23,7 @@ export type ActionGuards = {
   canFund: boolean;
   canReleaseMilestone: (index: number) => boolean;
   canCancel: boolean;
+  isFreelancer: boolean;
 };
 
 export function computeGuards(
@@ -29,10 +31,12 @@ export function computeGuards(
   callerAddress: string | null
 ): ActionGuards {
   if (!escrow || !callerAddress) {
-    return { canFund: false, canReleaseMilestone: () => false, canCancel: false };
+    return { canFund: false, canReleaseMilestone: () => false, canCancel: false, isFreelancer: false };
   }
   const isClient =
     escrow.client.toLowerCase() === callerAddress.toLowerCase();
+  const isFreelancer =
+    escrow.freelancer.toLowerCase() === callerAddress.toLowerCase();
   const isCreated = escrow.status === 'Created';
   const isFunded = escrow.status === 'Funded';
   const isTerminal =
@@ -53,6 +57,7 @@ export function computeGuards(
       return available >= ms.amount;
     },
     canCancel: isClient && (isCreated || isFunded) && !isTerminal,
+    isFreelancer,
   };
 }
 
@@ -82,18 +87,18 @@ function xlm(stroops: bigint): string {
 
 // ── TxProgress ────────────────────────────────────────────────────────────────
 
-type TxProgressProps = { status: TxStatus; error: string | null; txHash: string | null };
-function TxProgress({ status, error, txHash }: TxProgressProps) {
+type TxProgressProps = { status: TxStatus; error: string | null; txHash: string | null; id?: string };
+function TxProgress({ status, error, txHash, id }: TxProgressProps) {
   if (status === 'idle') return null;
   if (status === 'error')
     return (
-      <p role="alert" className="alert alert-error tx-progress small">
+      <p id={id} role="alert" className="alert alert-error tx-progress small">
         {error ?? 'An error occurred.'}
       </p>
     );
   if (status === 'confirmed')
     return (
-      <p role="status" className="alert tx-progress tx-progress-ok small">
+      <p id={id} role="status" className="alert tx-progress tx-progress-ok small">
         Confirmed!{' '}
         {txHash && (
           <a
@@ -108,7 +113,7 @@ function TxProgress({ status, error, txHash }: TxProgressProps) {
       </p>
     );
   return (
-    <p role="status" aria-live="polite" className="tx-progress small muted">
+    <p id={id} role="status" aria-live="polite" className="tx-progress small muted">
       {STATUS_LABELS[status]}
     </p>
   );
@@ -193,6 +198,7 @@ export default function OnChainEscrowActions({ id }: OnChainEscrowActionsProps) 
 
   const cancelTitleId = useId();
   const depositInputId = useId();
+  const txProgressId = useId();
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -221,7 +227,6 @@ export default function OnChainEscrowActions({ id }: OnChainEscrowActionsProps) 
   const guards = computeGuards(escrow, address ?? null);
   const isClient =
     escrow ? (address ?? '').toLowerCase() === escrow.client.toLowerCase() : false;
-
   const runTx = useCallback(
     async (buildFn: () => Promise<{ xdr: string; networkPassphrase: string }>) => {
       if (!address) return;
@@ -354,10 +359,10 @@ export default function OnChainEscrowActions({ id }: OnChainEscrowActionsProps) 
           </dl>
         </div>
 
-        {/* Read-only note for non-client */}
-        {!isClient && (
+        {/* Read-only note for non-participants */}
+        {!isClient && !guards.isFreelancer && (
           <p className="notice small muted">
-            Only the client can take actions on this contract. You are viewing in read-only mode.
+            You are viewing this contract in read-only mode.
           </p>
         )}
 
@@ -425,6 +430,16 @@ export default function OnChainEscrowActions({ id }: OnChainEscrowActionsProps) 
                       Release
                     </button>
                   )}
+                  {guards.isFreelancer && !ms.released && address && (
+                    <OnChainMilestoneReview
+                      escrow={escrow}
+                      milestoneIndex={i}
+                      address={address}
+                      isBusy={isBusy}
+                      onSuccess={load}
+                      statusRegionId={txProgressId}
+                    />
+                  )}
                 </li>
               ))}
             </ul>
@@ -446,7 +461,7 @@ export default function OnChainEscrowActions({ id }: OnChainEscrowActionsProps) 
           </div>
         )}
 
-        <TxProgress status={txStatus} error={txError} txHash={txHash} />
+        <TxProgress status={txStatus} error={txError} txHash={txHash} id={txProgressId} />
       </section>
     </>
   );

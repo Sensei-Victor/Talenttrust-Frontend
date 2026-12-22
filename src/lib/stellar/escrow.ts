@@ -224,6 +224,62 @@ export async function buildCancelTx(
   return buildTx(sourceAddress, op);
 }
 
+export async function buildSubmitMilestoneTx(
+  id: number,
+  milestoneIndex: number,
+  sourceAddress: string
+): Promise<BuiltTx> {
+  const contract = getEscrowContract();
+  const op = contract.call(
+    'submit_milestone',
+    nativeToScVal(id, { type: 'u32' }),
+    nativeToScVal(milestoneIndex, { type: 'u32' })
+  );
+  return buildTx(sourceAddress, op);
+}
+
+export async function buildClaimMilestoneTx(
+  id: number,
+  milestoneIndex: number,
+  sourceAddress: string
+): Promise<BuiltTx> {
+  const contract = getEscrowContract();
+  const op = contract.call(
+    'claim_milestone',
+    nativeToScVal(id, { type: 'u32' }),
+    nativeToScVal(milestoneIndex, { type: 'u32' })
+  );
+  return buildTx(sourceAddress, op);
+}
+
+export type MilestoneStatus = 'Pending' | 'Submitted' | 'Released';
+
+export async function getMilestoneStatus(
+  id: number,
+  milestoneIndex: number
+): Promise<MilestoneStatus> {
+  const retval = await simulateRead('get_milestone_status', [
+    nativeToScVal(id, { type: 'u32' }),
+    nativeToScVal(milestoneIndex, { type: 'u32' }),
+  ]);
+  const native = scValToNative(retval);
+  const variant = Array.isArray(native) && native.length === 1 ? native[0] : native;
+  if (variant === 'Pending' || variant === 'Submitted' || variant === 'Released') {
+    return variant;
+  }
+  throw new Error(`Unknown milestone status: ${String(variant)}`);
+}
+
+export async function getReviewWindow(id: number): Promise<number> {
+  const retval = await simulateRead('get_review_window', [
+    nativeToScVal(id, { type: 'u32' }),
+  ]);
+  const native = scValToNative(retval);
+  if (typeof native === 'bigint') return Number(native);
+  if (typeof native === 'number') return native;
+  throw new Error(`Unexpected review window type: ${typeof native}`);
+}
+
 // ── Utilities ───────────────────────────────────────────────────────────────
 
 /** Format stroops (bigint) as 7-decimal XLM string. No Number() on stroop values. */

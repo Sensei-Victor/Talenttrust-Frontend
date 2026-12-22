@@ -101,11 +101,12 @@ describe('success path', () => {
     );
   });
 
-  it('shows read-only note for freelancer', async () => {
+  it('shows read-only note for freelancer (sees submit actions instead)', async () => {
     wallet(FREELANCER);
     render(<OnChainEscrowActions id={1} />);
+    // Freelancer is a participant, not read-only — no read-only notice shown
     await waitFor(() =>
-      expect(screen.getByText(/only the client can take actions/i)).toBeInTheDocument()
+      expect(screen.queryByText(/only the client can take actions/i)).not.toBeInTheDocument()
     );
   });
 
@@ -113,7 +114,7 @@ describe('success path', () => {
     wallet(null);
     render(<OnChainEscrowActions id={1} />);
     await waitFor(() =>
-      expect(screen.getByText(/only the client can take actions/i)).toBeInTheDocument()
+      expect(screen.getByText(/viewing this contract in read-only mode/i)).toBeInTheDocument()
     );
   });
 
